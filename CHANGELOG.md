@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-02
+
 ### Added
 - Full 6-crate Rust workspace (`vynl-core`, `vynl-spotify`, `vynl-player`, `vynl-images`, `vynl-system`, `vynl-tui`) enforcing `#[forbid(unsafe_code)]`, strict `clippy::pedantic`, zero `openssl-sys`, and zero `libsqlite3-sys`.
 - Live Spotify Web API client (`reqwest` + `rustls-tls`), OAuth 2.0 PKCE CLI login (`vynl auth` / `vynl auth logout`), OS keyring storage (`keyring` with `0600` file fallback), `redb` ACID metadata cache, and `nucleo` local fuzzy search.

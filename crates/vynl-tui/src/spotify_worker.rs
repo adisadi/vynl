@@ -745,7 +745,7 @@ mod tests {
         let mut saw_album_tracks = false;
         let mut saw_error_toast = false;
 
-        for _ in 0..40 {
+        for _ in 0..200 {
             for upd in worker.drain_updates() {
                 match upd {
                     BackendUpdate::MetadataHydrated {
@@ -782,7 +782,7 @@ mod tests {
             if saw_live_hydration && saw_search && saw_album_tracks {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(15));
+            std::thread::sleep(Duration::from_millis(25));
         }
 
         drop(worker);

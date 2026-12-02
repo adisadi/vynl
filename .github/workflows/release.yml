@@ -53,17 +53,70 @@ jobs:
       - uses: goto-bus-stop/setup-zig@v2
         if: matrix.use_zigbuild
       - name: Build auditable release binary
-        if: "!matrix.use_zigbuild"
+        if: matrix.use_zigbuild == false
         run: cargo auditable build -p vynl-tui --release --target ${{ matrix.target }} ${{ matrix.features }}
       - name: Build static musl release binary via zigbuild
         if: matrix.use_zigbuild
         run: cargo auditable zigbuild -p vynl-tui --release --target ${{ matrix.target }} ${{ matrix.features }}
+      - name: Package Unix release archive
+        id: package-unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          ARCHIVE="vynl-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
+          mkdir -p dist/pkg
+          cp "target/${{ matrix.target }}/release/vynl" dist/pkg/vynl
+          cp README.md LICENSE dist/pkg/
+          tar -C dist/pkg -czf "dist/${ARCHIVE}" .
+          echo "archive=dist/${ARCHIVE}" >> "$GITHUB_OUTPUT"
+      - name: Package Windows release archive
+        id: package-windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "vynl-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
+          New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/vynl.exe" dist/pkg/vynl.exe
+          Copy-Item README.md, LICENSE dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "archive=dist/$archive"
       - name: Generate SLSA Build Provenance Attestation
         uses: actions/attest-build-provenance@v2
         with:
-          subject-path: "target/${{ matrix.target }}/release/vynl*"
+          subject-path: "${{ steps.package-unix.outputs.archive || steps.package-windows.outputs.archive }}"
       - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vynl-${{ matrix.target }}
-          path: target/${{ matrix.target }}/release/vynl*
+          name: release-${{ matrix.target }}
+          path: "${{ steps.package-unix.outputs.archive || steps.package-windows.outputs.archive }}"
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: build-and-attest
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download packaged release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: dist
+          merge-multiple: true
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          (cd dist && sha256sum vynl-* > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/vynl-* dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "vynl ${GITHUB_REF_NAME}" \
+              --generate-notes \
+              dist/vynl-* dist/SHA256SUMS.txt
+          fi
