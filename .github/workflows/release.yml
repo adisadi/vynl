@@ -34,6 +34,8 @@ jobs:
             features: ""
             use_zigbuild: false
     runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TARGET_DIR: ${{ matrix.os == 'windows-latest' && 'C:\t' || 'target' }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -52,9 +54,12 @@ jobs:
           tool: cargo-zigbuild
       - uses: goto-bus-stop/setup-zig@v2
         if: matrix.use_zigbuild
-      - name: Build auditable release binary
-        if: matrix.use_zigbuild == false
+      - name: Build auditable release binary (Unix)
+        if: matrix.use_zigbuild == false && runner.os != 'Windows'
         run: cargo auditable build -p vynl-tui --release --target ${{ matrix.target }} ${{ matrix.features }}
+      - name: Build auditable release binary (Windows)
+        if: matrix.use_zigbuild == false && runner.os == 'Windows'
+        run: cargo auditable build -p vynl-tui --release ${{ matrix.features }}
       - name: Build static musl release binary via zigbuild
         if: matrix.use_zigbuild
         run: cargo auditable zigbuild -p vynl-tui --release --target ${{ matrix.target }} ${{ matrix.features }}
@@ -65,7 +70,7 @@ jobs:
         run: |
           ARCHIVE="vynl-${GITHUB_REF_NAME}-${{ matrix.target }}.tar.gz"
           mkdir -p dist/pkg
-          cp "target/${{ matrix.target }}/release/vynl" dist/pkg/vynl
+          cp "${CARGO_TARGET_DIR}/${{ matrix.target }}/release/vynl" dist/pkg/vynl
           cp README.md LICENSE dist/pkg/
           tar -C dist/pkg -czf "dist/${ARCHIVE}" .
           echo "archive=dist/${ARCHIVE}" >> "$GITHUB_OUTPUT"
@@ -76,7 +81,7 @@ jobs:
         run: |
           $archive = "vynl-$env:GITHUB_REF_NAME-${{ matrix.target }}.zip"
           New-Item -ItemType Directory -Force -Path dist/pkg | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/vynl.exe" dist/pkg/vynl.exe
+          Copy-Item "$env:CARGO_TARGET_DIR\release\vynl.exe" dist/pkg/vynl.exe
           Copy-Item README.md, LICENSE dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive" -Force
           Add-Content -Path $env:GITHUB_OUTPUT -Value "archive=dist/$archive"
