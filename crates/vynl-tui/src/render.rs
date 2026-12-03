@@ -513,6 +513,29 @@ fn render_home_view(
     let normal = CellStyle::fg_bg(ctx.theme.text_primary, ctx.theme.background);
     let muted = CellStyle::fg_bg(ctx.theme.text_muted, ctx.theme.background);
 
+    if ctx.state.library.albums.is_empty() && ctx.view_tracks.is_empty() && ctx.state.user.is_none()
+    {
+        let hints = [
+            "Welcome to vynl — not connected to Spotify yet.",
+            "",
+            "1. Run `vynl auth` in your terminal to sign in (Web API + integrated audio).",
+            "   Using a custom callback? Pass `--redirect-uri http://127.0.0.1:8989/login`.",
+            "2. Or launch `vynl --demo` to explore with built-in demo tracks & cover art.",
+            "3. Press `?` for keybindings, `Ctrl+P` for Command Palette, or `Q` to quit.",
+        ];
+        for (i, line) in hints.iter().enumerate() {
+            let Ok(off) = u16::try_from(i) else {
+                break;
+            };
+            if inner.y + off >= inner.bottom() {
+                break;
+            }
+            let style = if i == 0 { accent } else { muted };
+            buf.put_str_clipped(inner.x, inner.y + off, line, inner.width, style);
+        }
+        return;
+    }
+
     buf.put_str_clipped(
         inner.x,
         inner.y,

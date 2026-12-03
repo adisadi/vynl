@@ -29,7 +29,8 @@ pub use error::PlayerError;
 ))]
 pub use librespot_engine::{
     IntegratedCommand, IntegratedEvent, IntegratedPlayerConfig, IntegratedPlayerHandle,
-    VynlLibrespotSink,
+    LIBRESPOT_CLIENT_ID, LIBRESPOT_DEFAULT_REDIRECT_PATH, LIBRESPOT_DEFAULT_REDIRECT_PORT,
+    LIBRESPOT_STREAMING_SCOPES, VynlLibrespotSink,
 };
 #[cfg(feature = "rodio-backend")]
 pub use sink::RodioAudioSink;

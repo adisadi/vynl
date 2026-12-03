@@ -137,12 +137,25 @@ impl AppPaths {
         self.cache_dir.join(METADATA_CACHE_FILE_NAME)
     }
 
+    /// Returns the persistent state directory storing `librespot` streaming credentials.
+    #[must_use]
+    pub fn librespot_credentials_dir(&self) -> PathBuf {
+        self.state_dir.join("librespot")
+    }
+
+    /// Returns the path to the saved `librespot` streaming credentials file (`credentials.json`).
+    #[must_use]
+    pub fn librespot_credentials_file(&self) -> PathBuf {
+        self.librespot_credentials_dir().join("credentials.json")
+    }
+
     /// Ensures that all configuration, cache, and state directories exist on disk.
     ///
     /// # Errors
     ///
     /// Returns an [`io::Error`] if any directory cannot be created.
     pub fn ensure_dirs(&self) -> io::Result<()> {
+        let librespot_dir = self.librespot_credentials_dir();
         for dir in [
             &self.config_dir,
             &self.themes_dir,
@@ -150,6 +163,7 @@ impl AppPaths {
             &self.image_cache_dir,
             &self.audio_cache_dir,
             &self.state_dir,
+            &librespot_dir,
         ] {
             fs::create_dir_all(dir)?;
         }

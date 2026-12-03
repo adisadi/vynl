@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 rust-version = "1.90"
 license = "GPL-3.0-or-later"
@@ -19,11 +19,11 @@ keywords = ["spotify", "tui", "terminal", "music", "ratatui"]
 categories = ["command-line-utilities", "multimedia::audio"]
 
 [workspace.dependencies]
-vynl-core = { version = "0.1.0", path = "crates/vynl-core" }
-vynl-spotify = { version = "0.1.0", path = "crates/vynl-spotify" }
-vynl-player = { version = "0.1.0", path = "crates/vynl-player" }
-vynl-images = { version = "0.1.0", path = "crates/vynl-images" }
-vynl-system = { version = "0.1.0", path = "crates/vynl-system" }
+vynl-core = { version = "0.1.1", path = "crates/vynl-core" }
+vynl-spotify = { version = "0.1.1", path = "crates/vynl-spotify" }
+vynl-player = { version = "0.1.1", path = "crates/vynl-player" }
+vynl-images = { version = "0.1.1", path = "crates/vynl-images" }
+vynl-system = { version = "0.1.1", path = "crates/vynl-system" }
 
 # Phase 2+ external crates (Pure-Rust & Cross-Compile-First; zero openssl-sys / libsqlite3-sys):
 crossterm = "0.28"

@@ -102,6 +102,8 @@ impl ListThumbnailPolicy {
 pub struct SpotifyConfig {
     /// User-supplied Spotify Developer `client_id` (BYO PKCE flow).
     pub client_id: Option<String>,
+    /// Optional custom OAuth 2.0 loopback redirect URI (e.g. `http://127.0.0.1:8989/login`).
+    pub redirect_uri: Option<String>,
     /// Playback mode (`integrated` or `remote`).
     pub playback_mode: PlaybackMode,
     /// Audio backend for integrated playback.
@@ -118,6 +120,7 @@ impl Default for SpotifyConfig {
     fn default() -> Self {
         Self {
             client_id: None,
+            redirect_uri: None,
             playback_mode: PlaybackMode::Integrated,
             audio_backend: AudioBackendKind::Rodio,
             device_name: String::from("vynl"),
@@ -251,6 +254,10 @@ impl AppConfig {
                 let s = parse_toml_string(val, line_no)?;
                 self.spotify.client_id = if s.is_empty() { None } else { Some(s) };
             }
+            ("spotify", "redirect_uri") => {
+                let s = parse_toml_string(val, line_no)?;
+                self.spotify.redirect_uri = if s.is_empty() { None } else { Some(s) };
+            }
             ("spotify", "playback_mode") => {
                 self.spotify.playback_mode = match parse_toml_string(val, line_no)?.as_str() {
                     "integrated" => PlaybackMode::Integrated,
@@ -342,9 +349,11 @@ impl AppConfig {
     #[must_use]
     pub fn to_toml(&self) -> String {
         let client_id = self.spotify.client_id.as_deref().unwrap_or("");
+        let redirect_uri = self.spotify.redirect_uri.as_deref().unwrap_or("");
         format!(
             "[spotify]\n\
              client_id = \"{client_id}\"\n\
+             redirect_uri = \"{redirect_uri}\"\n\
              playback_mode = \"{}\"\n\
              audio_backend = \"{}\"\n\
              device_name = \"{}\"\n\
@@ -422,6 +431,7 @@ mod tests {
     fn round_trips_config_toml() -> Result<(), String> {
         let mut cfg = AppConfig::default();
         cfg.spotify.client_id = Some(String::from("abc123clientid"));
+        cfg.spotify.redirect_uri = Some(String::from("http://127.0.0.1:8989/login"));
         cfg.spotify.audio_backend = AudioBackendKind::Subprocess;
         cfg.images.protocol = ImageProtocolPreference::Kitty;
         cfg.images.list_thumbnails = ListThumbnailPolicy::Always;

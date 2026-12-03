@@ -862,7 +862,9 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
         Ok(tracks)
     }
 
-    /// Saves (`liked == true`) or removes (`liked == false`) a track in Liked Songs (`PUT`/`DELETE /me/tracks`).
+    /// Saves (`liked == true`) or removes (`liked == false`) a track in Liked Songs
+    /// (`PUT`/`DELETE /me/tracks`, with automatic fallback to Spotify's February 2026
+    /// `/me/library` URI endpoint when restricted).
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, auth, restriction, or rate-limit failures.
@@ -873,8 +875,20 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
             HttpMethod::Delete
         };
         let path = format!("/me/tracks?ids={}", percent_encode(track_id));
-        self.send_api(method, &path, &[], None)?;
-        Ok(())
+        match self.send_api(method, &path, &[], None) {
+            Ok(_) => Ok(()),
+            Err(ApiError::RestrictedEndpoint { .. } | ApiError::NotFound(_)) => {
+                let uri = if track_id.starts_with("spotify:") {
+                    track_id.to_owned()
+                } else {
+                    format!("spotify:track:{track_id}")
+                };
+                let fallback = format!("/me/library?uris={}", percent_encode(&uri));
+                self.send_api(method, &fallback, &[], None)?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// Lists the user's playlists (`GET /me/playlists?limit=50`).
@@ -892,6 +906,9 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
 
     /// Fetches tracks for `playlist_id`, honoring `cached_snapshot_id` via `If-None-Match`
     /// and short-circuiting both HTTP `304 Not Modified` and matching `snapshot_id` responses.
+    ///
+    /// Supports both Spotify's legacy `tracks.items[].track` schema and the February 2026
+    /// `/playlists/{id}/items` (`item`) schema automatically.
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, auth, restriction, rate-limit, or parse failures.
@@ -914,47 +931,64 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
             "/playlists/{}?fields=snapshot_id,tracks.items(track(id,name,duration_ms,explicit,artists(name),album(name,images)))",
             percent_encode(playlist_id)
         );
-        let resp = self.send_api(HttpMethod::Get, &path, &extra_headers, None)?;
-
-        if resp.status == 304 {
-            return Ok(PlaylistTracksOutcome::NotModified {
-                snapshot_id: cached_snapshot_id.unwrap_or_default().to_owned(),
-            });
-        }
-
-        let json = parse_json(&resp.body).map_err(ApiError::Parse)?;
-        let snapshot_id = json.get_str("snapshot_id").unwrap_or_default().to_owned();
-
-        if let Some(cached) = cached_snapshot_id
-            && !cached.is_empty()
-            && snapshot_id == cached
-        {
-            return Ok(PlaylistTracksOutcome::NotModified { snapshot_id });
-        }
-
-        let etag = resp.header("ETag").map(ToOwned::to_owned);
-        let mut tracks = Vec::new();
-        if let Some(items) = json
-            .get_path(&["tracks", "items"])
-            .and_then(JsonValue::as_array)
-        {
-            for entry in items {
-                if let Some(track_val) = entry.get("track")
-                    && let Some(track) = parse_track(track_val)
-                {
-                    tracks.push(track);
+        match self.send_api(HttpMethod::Get, &path, &extra_headers, None) {
+            Ok(resp) => {
+                if resp.status == 304 {
+                    return Ok(PlaylistTracksOutcome::NotModified {
+                        snapshot_id: cached_snapshot_id.unwrap_or_default().to_owned(),
+                    });
                 }
-            }
-        }
 
-        Ok(PlaylistTracksOutcome::Updated {
-            snapshot_id,
-            etag,
-            tracks,
-        })
+                let json = parse_json(&resp.body).map_err(ApiError::Parse)?;
+                let snapshot_id = json.get_str("snapshot_id").unwrap_or_default().to_owned();
+
+                if let Some(cached) = cached_snapshot_id
+                    && !cached.is_empty()
+                    && snapshot_id == cached
+                {
+                    return Ok(PlaylistTracksOutcome::NotModified { snapshot_id });
+                }
+
+                let etag = resp.header("ETag").map(ToOwned::to_owned);
+                let mut tracks = extract_playlist_entries(&json);
+                if tracks.is_empty()
+                    && let Ok(fallback_tracks) = self.fetch_playlist_items_endpoint(playlist_id)
+                    && !fallback_tracks.is_empty()
+                {
+                    tracks = fallback_tracks;
+                }
+
+                Ok(PlaylistTracksOutcome::Updated {
+                    snapshot_id,
+                    etag,
+                    tracks,
+                })
+            }
+            Err(ApiError::RestrictedEndpoint { .. } | ApiError::NotFound(_)) => {
+                let tracks = self.fetch_playlist_items_endpoint(playlist_id)?;
+                Ok(PlaylistTracksOutcome::Updated {
+                    snapshot_id: String::new(),
+                    etag: None,
+                    tracks,
+                })
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn fetch_playlist_items_endpoint(
+        &self,
+        playlist_id: &str,
+    ) -> Result<Vec<TrackSummary>, ApiError> {
+        let path = format!("/playlists/{}/items?limit=50", percent_encode(playlist_id));
+        let resp = self.send_api(HttpMethod::Get, &path, &[], None)?;
+        let json = parse_json(&resp.body).map_err(ApiError::Parse)?;
+        Ok(extract_playlist_entries(&json))
     }
 
     /// Searches Spotify across tracks, albums, artists, playlists, and episodes (`GET /search`).
+    ///
+    /// Uses `limit=10` to stay compliant with Spotify's February 2026 Development Mode search cap.
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, auth, rate-limit, or parse failures.
@@ -965,7 +999,7 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
         }
 
         let path = format!(
-            "/search?q={}&type=track,album,artist,playlist,episode&limit=20",
+            "/search?q={}&type=track,album,artist,playlist,episode&limit=10",
             percent_encode(trimmed)
         );
         let resp = self.send_api(HttpMethod::Get, &path, &[], None)?;
@@ -1133,7 +1167,8 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
     }
 
     /// Appends one or more track or episode URIs to `playlist_id`
-    /// (`POST /playlists/{playlist_id}/tracks`).
+    /// (`POST /playlists/{playlist_id}/tracks`, with automatic fallback to
+    /// Spotify's February 2026 `/playlists/{playlist_id}/items` endpoint).
     ///
     /// # Errors
     /// Returns [`ApiError`] on transport, auth, restriction, or rate-limit failures.
@@ -1152,8 +1187,15 @@ impl<T: HttpTransport> SpotifyApiClient<T> {
             String::from("application/json"),
         )];
         let path = format!("/playlists/{}/tracks", percent_encode(playlist_id));
-        self.send_api(HttpMethod::Post, &path, &headers, Some(&body))?;
-        Ok(())
+        match self.send_api(HttpMethod::Post, &path, &headers, Some(&body)) {
+            Ok(_) => Ok(()),
+            Err(ApiError::RestrictedEndpoint { .. } | ApiError::NotFound(_)) => {
+                let fallback = format!("/playlists/{}/items", percent_encode(playlist_id));
+                self.send_api(HttpMethod::Post, &fallback, &headers, Some(&body))?;
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     fn send_api(
@@ -1382,6 +1424,32 @@ fn parse_artist(value: &JsonValue) -> Option<ArtistSummary> {
     })
 }
 
+fn extract_playlist_entries(json: &JsonValue) -> Vec<TrackSummary> {
+    let entries = json
+        .get_path(&["tracks", "items"])
+        .and_then(JsonValue::as_array)
+        .or_else(|| {
+            json.get_path(&["items", "items"])
+                .and_then(JsonValue::as_array)
+        })
+        .or_else(|| json.get_array("items"));
+
+    let Some(items) = entries else {
+        return Vec::new();
+    };
+
+    let mut tracks = Vec::with_capacity(items.len());
+    for entry in items {
+        let track_val = entry.get("track").or_else(|| entry.get("item"));
+        if let Some(val) = track_val
+            && let Some(track) = parse_track(val)
+        {
+            tracks.push(track);
+        }
+    }
+    tracks
+}
+
 fn parse_playlist(value: &JsonValue) -> Option<PlaylistSummary> {
     if value.is_null() {
         return None;
@@ -1398,6 +1466,11 @@ fn parse_playlist(value: &JsonValue) -> Option<PlaylistSummary> {
     let track_count = value
         .get_path(&["tracks", "total"])
         .and_then(JsonValue::as_u32)
+        .or_else(|| {
+            value
+                .get_path(&["items", "total"])
+                .and_then(JsonValue::as_u32)
+        })
         .unwrap_or(0);
     let snapshot_id = value.get_str("snapshot_id").unwrap_or("").to_owned();
     let cover = parse_first_image(value);
@@ -1999,7 +2072,7 @@ mod tests {
     #[test]
     fn phase3_endpoints_degrade_gracefully_on_http_403() {
         let mock = MockSpotifyTransport::new();
-        for _ in 0..6 {
+        for _ in 0..7 {
             mock.push_json(
                 403,
                 r#"{"error":{"status":403,"message":"Insufficient scope or restricted endpoint"}}"#,
@@ -2025,7 +2098,7 @@ mod tests {
             (client.saved_episodes().map(|_| ()), "/me/episodes?limit=50"),
             (
                 client.add_tracks_to_playlist("pl_1", &["spotify:track:t1"]),
-                "/playlists/pl_1/tracks",
+                "/playlists/pl_1/items",
             ),
         ];
 
@@ -2041,5 +2114,52 @@ mod tests {
                 assert!(err.is_gracefully_degradable());
             }
         }
+    }
+
+    #[test]
+    fn supports_feb_2026_playlist_items_and_me_library_fallbacks() -> Result<(), String> {
+        let mock = MockSpotifyTransport::new();
+        // 1. Legacy playlist endpoint returns 403 -> falls back to /playlists/{id}/items with `item` wrapper
+        mock.push_json(403, r#"{"error":{"status":403,"message":"Deprecated"}}"#);
+        mock.push_json(
+            200,
+            r#"{"items":[{"item":{"id":"t42","name":"Aerodynamic","duration_ms":212000,"explicit":false,"artists":[{"name":"Daft Punk"}],"album":{"name":"Discovery","images":[]}}}]}"#,
+        );
+        // 2. Legacy PUT /me/tracks returns 403 -> falls back to PUT /me/library?uris=spotify:track:t42
+        mock.push_json(403, r#"{"error":{"status":403,"message":"Deprecated"}}"#);
+        mock.push_json(200, "");
+        // 3. Legacy POST /playlists/{id}/tracks returns 403 -> falls back to POST /playlists/{id}/items
+        mock.push_json(403, r#"{"error":{"status":403,"message":"Deprecated"}}"#);
+        mock.push_json(201, r#"{"snapshot_id":"snap-new"}"#);
+
+        let client = SpotifyApiClient::new(mock, "tok-2026").with_retry_sleep(false);
+
+        let outcome = client
+            .playlist_tracks("pl_new", None)
+            .map_err(|e| e.to_string())?;
+        match outcome {
+            PlaylistTracksOutcome::Updated { tracks, .. } => {
+                assert_eq!(tracks.len(), 1);
+                assert_eq!(tracks[0].title, "Aerodynamic");
+            }
+            PlaylistTracksOutcome::NotModified { .. } => {
+                return Err(String::from("expected Updated playlist tracks"));
+            }
+        }
+
+        client.toggle_like("t42", true).map_err(|e| e.to_string())?;
+        client
+            .add_tracks_to_playlist("pl_new", &["spotify:track:t42"])
+            .map_err(|e| e.to_string())?;
+
+        let reqs = client.transport().recorded_requests();
+        assert!(reqs[1].url.ends_with("/playlists/pl_new/items?limit=50"));
+        assert!(
+            reqs[3]
+                .url
+                .ends_with("/me/library?uris=spotify%3Atrack%3At42")
+        );
+        assert!(reqs[5].url.ends_with("/playlists/pl_new/items"));
+        Ok(())
     }
 }

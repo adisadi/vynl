@@ -18,7 +18,7 @@ use vynl_spotify::AuthState;
 use vynl_system::paths::AppPaths;
 use vynl_system::{IpcCommand, ipc_transport_name, media_control_backend_name};
 
-use crate::auth::{AuthOptions, DEFAULT_AUTH_PORT};
+use crate::auth::AuthOptions;
 
 /// Parsed top-level CLI invocation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -104,17 +104,21 @@ where
 }
 
 fn parse_auth_args(args: &[String]) -> Result<AuthOptions, String> {
-    let mut opts = AuthOptions {
-        client_id: None,
-        port: DEFAULT_AUTH_PORT,
-        logout: false,
-    };
+    let mut opts = AuthOptions::default();
 
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "logout" | "--logout" => {
                 opts.logout = true;
+                i += 1;
+            }
+            "--no-streaming" => {
+                opts.skip_streaming = true;
+                i += 1;
+            }
+            "--streaming-only" => {
+                opts.streaming_only = true;
                 i += 1;
             }
             "--client-id" => {
@@ -125,6 +129,15 @@ fn parse_auth_args(args: &[String]) -> Result<AuthOptions, String> {
                     return Err(String::from("`--client-id` cannot be empty"));
                 }
                 opts.client_id = Some(val.trim().to_owned());
+                i += 2;
+            }
+            "--redirect-uri" => {
+                let Some(val) = args.get(i + 1) else {
+                    return Err(String::from("missing value for `--redirect-uri`"));
+                };
+                let trimmed = val.trim();
+                let _ = vynl_spotify::pkce::parse_loopback_redirect_uri(trimmed)?;
+                opts.redirect_uri = Some(trimmed.to_owned());
                 i += 2;
             }
             "--port" => {
@@ -207,6 +220,17 @@ pub fn format_doctor_report() -> String {
     } else {
         vynl_spotify::initial_auth_state(&cfg.spotify)
     };
+    let redirect_uri = cfg
+        .spotify
+        .redirect_uri
+        .as_deref()
+        .unwrap_or("http://127.0.0.1:8888/callback (default)");
+    let streaming_creds_file = paths.librespot_credentials_file();
+    let streaming_status = if streaming_creds_file.is_file() {
+        format!("saved ({})", streaming_creds_file.display())
+    } else {
+        String::from("not configured (run `vynl auth` for integrated audio)")
+    };
     let custom_themes = storage::discover_custom_themes(&paths);
 
     format!(
@@ -218,6 +242,8 @@ pub fn format_doctor_report() -> String {
          image protocol:    {} (list thumbnails: {})\n\
          audio backends:    rodio={}, subprocess={}, visualizer={}\n\
          spotify auth:      {auth_state:?} ({} OAuth scopes)\n\
+         redirect uri:      {redirect_uri}\n\
+         streaming creds:   {streaming_status}\n\
          active theme:      {} (custom themes: {})\n\
          media controls:    {}\n\
          ipc transport:     {} ({})\n\
@@ -259,8 +285,13 @@ pub const fn usage_text() -> &'static str {
      USAGE:\n  \
        vynl                                      Launch the interactive TUI\n  \
        vynl --demo                               Launch TUI with built-in demo catalog & cover art\n  \
-       vynl auth [--client-id ID] [--port PORT]  Authenticate with Spotify via OAuth 2.0 PKCE\n  \
-       vynl auth logout                          Clear stored Spotify OAuth tokens\n  \
+       vynl auth [OPTIONS]                       Authenticate Web API + integrated streaming audio\n    \
+         --client-id <ID>                        Save & use a Spotify Developer Client ID\n    \
+         --port <PORT>                           Loopback callback port (default: 8888)\n    \
+         --redirect-uri <URL>                    Custom loopback URI (e.g. http://127.0.0.1:8989/login)\n    \
+         --streaming-only                        Only authenticate integrated librespot playback\n    \
+         --no-streaming                          Skip integrated playback login (remote mode only)\n  \
+       vynl auth logout                          Clear stored Spotify tokens & streaming credentials\n  \
        vynl --render-demo                        Render one demo frame (add --plain for plain text)\n  \
        vynl doctor                               Print terminal image, path & platform diagnostics\n  \
        vynl status [--json]                      Print playback status from the running instance\n  \
@@ -295,11 +326,29 @@ mod tests {
             Ok(CliAction::Auth(AuthOptions::default()))
         );
         assert_eq!(
-            parse_args(["auth", "--client-id", "abc123", "--port", "9000"]),
+            parse_args([
+                "auth",
+                "--client-id",
+                "abc123",
+                "--redirect-uri",
+                "http://127.0.0.1:8989/login",
+                "--port",
+                "9000",
+            ]),
             Ok(CliAction::Auth(AuthOptions {
                 client_id: Some(String::from("abc123")),
                 port: 9000,
+                redirect_uri: Some(String::from("http://127.0.0.1:8989/login")),
+                skip_streaming: false,
+                streaming_only: false,
                 logout: false,
+            }))
+        );
+        assert_eq!(
+            parse_args(["auth", "--streaming-only"]),
+            Ok(CliAction::Auth(AuthOptions {
+                streaming_only: true,
+                ..AuthOptions::default()
             }))
         );
         assert_eq!(
@@ -307,10 +356,14 @@ mod tests {
             Ok(CliAction::Auth(AuthOptions {
                 client_id: None,
                 port: DEFAULT_AUTH_PORT,
+                redirect_uri: None,
+                skip_streaming: false,
+                streaming_only: false,
                 logout: true,
             }))
         );
         assert!(parse_args(["auth", "--port", "0"]).is_err());
+        assert!(parse_args(["auth", "--redirect-uri", "https://example.com/cb"]).is_err());
         assert_eq!(parse_args(["doctor"]), Ok(CliAction::Doctor));
         assert_eq!(
             parse_args(["status", "--json"]),
@@ -332,6 +385,7 @@ mod tests {
         let report = format_doctor_report();
         assert!(report.contains("vynl "));
         assert!(report.contains("image protocol:"));
+        assert!(report.contains("streaming creds:"));
         assert!(report.contains("strictly Spotify-only"));
         assert!(report.contains("config path:"));
         assert!(report.contains("themes dir:"));

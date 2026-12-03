@@ -36,6 +36,18 @@ use crate::sync::resolve_backend;
 #[cfg(feature = "visualizer")]
 use crate::visualizer::SpectrumAnalyzer;
 
+/// Spotify's official desktop/Keymaster OAuth client ID used by `librespot` for streaming auth.
+pub const LIBRESPOT_CLIENT_ID: &str = "65b708073fc0480ea92a077233ca87bd";
+
+/// OAuth scopes required to mint reusable `librespot` streaming credentials.
+pub const LIBRESPOT_STREAMING_SCOPES: &[&str] = &["streaming"];
+
+/// Default loopback port for `librespot` streaming OAuth callbacks.
+pub const LIBRESPOT_DEFAULT_REDIRECT_PORT: u16 = 8898;
+
+/// Default loopback HTTP path for `librespot` streaming OAuth callbacks.
+pub const LIBRESPOT_DEFAULT_REDIRECT_PATH: &str = "/login";
+
 /// Number of logarithmic FFT spectrum bands matching Zen mode's visualizer.
 #[cfg(feature = "visualizer")]
 const ZEN_SPECTRUM_BANDS: usize = 16;
@@ -49,6 +61,8 @@ pub struct IntegratedPlayerConfig {
     pub bitrate_kbps: u16,
     /// Directory used for bounded temporary `librespot` audio stream caching.
     pub cache_dir: PathBuf,
+    /// Optional persistent directory storing `librespot` `credentials.json` and `volume`.
+    pub credentials_dir: Option<PathBuf>,
     /// Maximum disk stream cache size in MiB (`0` disables on-disk audio caching).
     pub stream_cache_mb: u32,
     /// Preferred local PCM audio backend.
@@ -63,9 +77,17 @@ impl IntegratedPlayerConfig {
             device_name: config.device_name.clone(),
             bitrate_kbps: config.bitrate_kbps,
             cache_dir: cache_dir.into(),
+            credentials_dir: None,
             stream_cache_mb: config.stream_cache_mb,
             backend: config.audio_backend,
         }
+    }
+
+    /// Attaches a persistent directory for storing `librespot` `credentials.json` and volume.
+    #[must_use]
+    pub fn with_credentials_dir(mut self, credentials_dir: impl Into<PathBuf>) -> Self {
+        self.credentials_dir = Some(credentials_dir.into());
+        self
     }
 
     /// Maps [`Self::bitrate_kbps`] onto a `librespot` [`Bitrate`] tier (`96`, `160`, or `320` kbps).
@@ -87,24 +109,23 @@ impl IntegratedPlayerConfig {
         }
     }
 
-    /// Builds a bounded `librespot` [`Cache`], honoring `stream_cache_mb == 0` as disabled.
+    /// Builds a bounded `librespot` [`Cache`], persisting credentials/volume when
+    /// `credentials_dir` is set and honoring `stream_cache_mb == 0` as audio cache disabled.
     ///
-    /// Returns `Ok(None)` when [`Self::stream_cache_mb`] is `0`.
+    /// Returns `Ok(None)` when both `credentials_dir` is unset and [`Self::stream_cache_mb`] is `0`.
     ///
     /// # Errors
     /// Returns [`PlayerError::CacheError`] if initializing the cache directory fails.
     pub fn to_cache(&self) -> Result<Option<Cache>, PlayerError> {
-        if self.stream_cache_mb == 0 {
+        let cred_dir = self.credentials_dir.as_deref();
+        let audio_dir = (self.stream_cache_mb > 0).then_some(self.cache_dir.as_path());
+        if cred_dir.is_none() && audio_dir.is_none() {
             return Ok(None);
         }
-        let size_limit = u64::from(self.stream_cache_mb).saturating_mul(BYTES_PER_MIB);
-        let cache = Cache::new(
-            None::<&Path>,
-            None,
-            Some(self.cache_dir.as_path()),
-            Some(size_limit),
-        )
-        .map_err(|err| PlayerError::CacheError(err.to_string()))?;
+        let size_limit =
+            audio_dir.map(|_| u64::from(self.stream_cache_mb).saturating_mul(BYTES_PER_MIB));
+        let cache = Cache::new(cred_dir, cred_dir, audio_dir, size_limit)
+            .map_err(|err| PlayerError::CacheError(err.to_string()))?;
         Ok(Some(cache))
     }
 
@@ -291,6 +312,91 @@ pub struct IntegratedPlayerHandle {
 }
 
 impl IntegratedPlayerHandle {
+    /// Returns `true` when reusable `librespot` credentials exist in `credentials_dir`.
+    #[must_use]
+    pub fn has_saved_credentials(credentials_dir: &Path) -> bool {
+        Cache::new(Some(credentials_dir), None, None, None)
+            .ok()
+            .and_then(|cache| cache.credentials())
+            .is_some()
+    }
+
+    /// Connects to Spotify using a `streaming`-scoped OAuth `access_token`, verifies
+    /// `login5` playback authorization, and persists reusable `credentials.json` (`0600`)
+    /// into `config.credentials_dir`.
+    ///
+    /// # Errors
+    /// Returns [`PlayerError::InvalidState`] if the token or `credentials_dir` is missing
+    /// or Spotify rejects the session, [`PlayerError::CacheError`] if cache init fails,
+    /// or [`PlayerError::Io`] if building the temporary `tokio` runtime fails.
+    pub fn authenticate_and_save_credentials(
+        config: &IntegratedPlayerConfig,
+        streaming_access_token: String,
+    ) -> Result<String, PlayerError> {
+        if streaming_access_token.trim().is_empty() {
+            return Err(PlayerError::InvalidState(String::from(
+                "Spotify streaming access token must not be empty",
+            )));
+        }
+        let Some(cred_dir) = config.credentials_dir.as_deref() else {
+            return Err(PlayerError::InvalidState(String::from(
+                "credentials_dir must be configured to persist librespot credentials",
+            )));
+        };
+
+        let cache = Cache::new(Some(cred_dir), Some(cred_dir), None, None)
+            .map_err(|err| PlayerError::CacheError(err.to_string()))?;
+        let runtime = TokioRuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("vynl-librespot-auth")
+            .build()?;
+
+        let session_config = config.to_session_config();
+        let credentials = Credentials::with_access_token(streaming_access_token);
+
+        let username = runtime.block_on(async move {
+            let session = Session::new(session_config, Some(cache));
+            session.connect(credentials, true).await.map_err(|err| {
+                PlayerError::InvalidState(format!("librespot authentication failed: {err}"))
+            })?;
+            let _ = session.login5().auth_token().await.map_err(|err| {
+                PlayerError::InvalidState(format!("librespot login5 verification failed: {err}"))
+            })?;
+            let user = session.username();
+            session.shutdown();
+            Ok::<String, PlayerError>(user)
+        })?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let cred_file = cred_dir.join("credentials.json");
+            let _ = std::fs::set_permissions(&cred_file, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(username)
+    }
+
+    /// Spawns the integrated `librespot` player using previously saved `credentials.json`
+    /// from `config.credentials_dir`.
+    ///
+    /// # Errors
+    /// Returns [`PlayerError::InvalidState`] if no saved credentials exist,
+    /// [`PlayerError::CacheError`] if initializing the cache fails,
+    /// or [`PlayerError::Io`] if building the `tokio` runtime or spawning the thread fails.
+    pub fn spawn_from_saved_credentials(
+        config: IntegratedPlayerConfig,
+    ) -> Result<Self, PlayerError> {
+        let cache = config.to_cache()?;
+        let credentials = cache.as_ref().and_then(Cache::credentials).ok_or_else(|| {
+            PlayerError::InvalidState(String::from(
+                "no saved librespot streaming credentials found — run `vynl auth`",
+            ))
+        })?;
+        Self::spawn_with_credentials(config, credentials, cache)
+    }
+
     /// Spawns a dedicated `tokio` runtime thread that connects to Spotify using `access_token`,
     /// initializes `librespot`'s [`Player`] with [`VynlLibrespotSink`], and runs [`Spirc`].
     ///
@@ -307,8 +413,16 @@ impl IntegratedPlayerHandle {
                 "Spotify access token must not be empty",
             )));
         }
-
         let cache = config.to_cache()?;
+        let credentials = Credentials::with_access_token(access_token);
+        Self::spawn_with_credentials(config, credentials, cache)
+    }
+
+    fn spawn_with_credentials(
+        config: IntegratedPlayerConfig,
+        credentials: Credentials,
+        cache: Option<Cache>,
+    ) -> Result<Self, PlayerError> {
         let runtime = TokioRuntimeBuilder::new_multi_thread()
             .worker_threads(2)
             .enable_all()
@@ -333,7 +447,7 @@ impl IntegratedPlayerHandle {
             .spawn(move || {
                 runtime.block_on(run_integrated_session(
                     config,
-                    access_token,
+                    credentials,
                     cache,
                     cmd_rx,
                     event_tx,
@@ -413,7 +527,7 @@ fn build_spectrum_tap(analyzer: Arc<Mutex<SpectrumAnalyzer>>) -> PcmTapCallback 
 
 async fn run_integrated_session(
     config: IntegratedPlayerConfig,
-    access_token: String,
+    credentials: Credentials,
     cache: Option<Cache>,
     mut cmd_rx: tokio_mpsc::UnboundedReceiver<IntegratedCommand>,
     event_tx: std_mpsc::Sender<IntegratedEvent>,
@@ -423,12 +537,18 @@ async fn run_integrated_session(
     let player_config = config.to_player_config();
     let connect_config = config.to_connect_config();
     let device_name = connect_config.name.clone();
-    let credentials = Credentials::with_access_token(access_token);
+    let initial_volume = cache
+        .as_ref()
+        .and_then(Cache::volume)
+        .unwrap_or_else(|| percent_to_librespot_volume(80));
 
     let session = Session::new(session_config, cache);
 
     let mixer: Arc<dyn Mixer> = match SoftMixer::open(MixerConfig::default()) {
-        Ok(mixer) => Arc::new(mixer),
+        Ok(mixer) => {
+            mixer.set_volume(initial_volume);
+            Arc::new(mixer)
+        }
         Err(err) => {
             let _ = event_tx.send(IntegratedEvent::Error(format!(
                 "failed to initialize soft mixer: {err}"
@@ -518,7 +638,10 @@ fn apply_command(
             start_playing,
             position_ms,
         } => match SpotifyUri::from_uri(&spotify_uri) {
-            Ok(uri) => player.load(uri, start_playing, position_ms),
+            Ok(uri) => {
+                let _ = spirc.activate();
+                player.load(uri, start_playing, position_ms);
+            }
             Err(err) => {
                 let _ = event_tx.send(IntegratedEvent::Error(format!(
                     "invalid Spotify URI `{spotify_uri}`: {err}"
@@ -584,10 +707,17 @@ fn build_audio_sink(backend: AudioBackendKind) -> Box<dyn AudioSink + Send> {
     let resolved = resolve_backend(backend, CompiledPlayerFeatures::current());
 
     #[cfg(feature = "rodio-backend")]
-    if resolved == Some(AudioBackendKind::Rodio)
-        && let Ok(sink) = crate::sink::RodioAudioSink::new(format)
-    {
-        return Box::new(sink);
+    if resolved == Some(AudioBackendKind::Rodio) {
+        if let Ok(sink) = crate::sink::RodioAudioSink::open_default(format) {
+            return Box::new(sink);
+        }
+        #[cfg(feature = "subprocess-backend")]
+        if let Some(sink) = try_spawn_default_subprocess(format) {
+            return Box::new(sink);
+        }
+        if let Ok(sink) = crate::sink::RodioAudioSink::new(format) {
+            return Box::new(sink);
+        }
     }
 
     #[cfg(feature = "subprocess-backend")]
@@ -685,6 +815,7 @@ mod tests {
             device_name: String::from("vynl"),
             bitrate_kbps: 320,
             cache_dir: dir.clone(),
+            credentials_dir: None,
             stream_cache_mb: 0,
             backend: AudioBackendKind::Rodio,
         };
@@ -864,6 +995,22 @@ mod tests {
             (peak_hz - 440.0).abs() <= bin_width_hz,
             "expected peak near 440 Hz, got {peak_hz} Hz"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn saved_credentials_check_and_spawn_handle_missing_dir_cleanly() -> Result<(), String> {
+        let dir = unique_temp_dir("librespot_creds")?;
+        let _ = fs::create_dir_all(&dir);
+        assert!(!IntegratedPlayerHandle::has_saved_credentials(&dir));
+
+        let spotify = SpotifyConfig::default();
+        let cfg =
+            IntegratedPlayerConfig::from_spotify_config(&spotify, &dir).with_credentials_dir(&dir);
+        assert!(cfg.to_cache().map_err(|e| e.to_string())?.is_some());
+        assert!(IntegratedPlayerHandle::spawn_from_saved_credentials(cfg).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

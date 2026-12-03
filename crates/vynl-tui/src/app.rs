@@ -45,6 +45,7 @@ use vynl_system::paths::AppPaths;
 use crate::buffer::Buffer;
 use crate::input::{TerminalGuard, TerminalInput, poll_terminal_event, query_terminal_size};
 use crate::layout::FrameLayout;
+use crate::logging::FileLogger;
 use crate::render::{RenderContext, filter_palette_entries, render_frame};
 use crate::spotify_worker::{BackendRequest, BackendUpdate, SpotifyWorkerHandle};
 use crate::storage;
@@ -84,6 +85,12 @@ pub struct VynlApp {
         any(feature = "rodio-backend", feature = "subprocess-backend")
     ))]
     integrated_player: Option<IntegratedPlayerHandle>,
+    /// Whether the integrated `librespot` player has completed Spotify Connect registration.
+    #[cfg(all(
+        not(target_os = "freebsd"),
+        any(feature = "rodio-backend", feature = "subprocess-backend")
+    ))]
+    integrated_connected: bool,
     /// Live local OS media control bridge (`souvlaki` MPRIS2/SMTC/MediaRemote with fallback).
     pub media_bridge: SystemMediaBridge,
     /// Inbound OS media-key event receiver.
@@ -92,6 +99,8 @@ pub struct VynlApp {
     pub notifier: LocalOsNotifier,
     /// Resolved OS/XDG application paths.
     pub paths: AppPaths,
+    /// Append-only file logger (`~/.local/state/vynl/vynl.log`).
+    logger: FileLogger,
     /// Optional non-blocking background Spotify Web API + `redb` cache worker.
     spotify_worker: Option<SpotifyWorkerHandle>,
     /// Cached playlist tracks loaded from Spotify / `redb`, keyed by playlist ID.
@@ -157,6 +166,7 @@ impl VynlApp {
         let l1_cap = config.images.max_memory_cache_items;
         let notif_enabled = config.integrations.notifications;
 
+        let logger = FileLogger::new(&paths.log_file);
         let mut app = Self {
             l1_cache: L1ImageCache::new(l1_cap),
             disk_cache,
@@ -175,10 +185,16 @@ impl VynlApp {
                 any(feature = "rodio-backend", feature = "subprocess-backend")
             ))]
             integrated_player: None,
+            #[cfg(all(
+                not(target_os = "freebsd"),
+                any(feature = "rodio-backend", feature = "subprocess-backend")
+            ))]
+            integrated_connected: false,
             media_bridge,
             media_rx,
             notifier: LocalOsNotifier::new().with_enabled(notif_enabled),
             paths,
+            logger,
             config,
             spotify_worker: None,
             playlist_tracks: BTreeMap::new(),
@@ -242,6 +258,7 @@ impl VynlApp {
 
         let l1_cap = config.images.max_memory_cache_items;
         let notif_enabled = config.integrations.notifications;
+        let logger = FileLogger::new(&paths.log_file);
 
         let mut app = Self {
             l1_cache: L1ImageCache::new(l1_cap),
@@ -261,10 +278,16 @@ impl VynlApp {
                 any(feature = "rodio-backend", feature = "subprocess-backend")
             ))]
             integrated_player: None,
+            #[cfg(all(
+                not(target_os = "freebsd"),
+                any(feature = "rodio-backend", feature = "subprocess-backend")
+            ))]
+            integrated_connected: false,
             media_bridge,
             media_rx,
             notifier: LocalOsNotifier::new().with_enabled(notif_enabled),
             paths,
+            logger,
             config,
             spotify_worker: None,
             playlist_tracks: BTreeMap::new(),
@@ -289,6 +312,22 @@ impl VynlApp {
         self.spotify_worker = Some(worker);
     }
 
+    fn activate_demo_catalog(&mut self) {
+        self.demo_mode = true;
+        self.state.user = Some(self.demo.user.clone());
+        self.state.library = self.demo.to_library_state();
+        self.state.devices.clone_from(&self.demo.devices);
+        self.state.playback = self.demo.initial_playback_state();
+        self.state.queue.up_next = self.demo.tracks.iter().skip(1).take(5).cloned().collect();
+        self.state
+            .queue
+            .recently_played
+            .clone_from(&self.demo.recently_played);
+        self.state.search_results = self.demo.search("");
+        self.refresh_adaptive_theme();
+        self.sync_os_bridges(false);
+    }
+
     fn try_connect_live_spotify(&mut self) {
         let Some(client_id) = self.config.spotify.client_id.clone() else {
             self.dispatch(AppEvent::OpenModal(ActiveModal::SetupWizard {
@@ -307,12 +346,25 @@ impl VynlApp {
                     let player_cfg = IntegratedPlayerConfig::from_spotify_config(
                         &self.config.spotify,
                         self.paths.audio_cache_dir.clone(),
-                    );
-                    if let Ok(handle) = IntegratedPlayerHandle::spawn_with_access_token(
-                        player_cfg,
-                        tokens.access_token.clone(),
-                    ) {
-                        self.integrated_player = Some(handle);
+                    )
+                    .with_credentials_dir(self.paths.librespot_credentials_dir());
+                    match IntegratedPlayerHandle::spawn_from_saved_credentials(player_cfg) {
+                        Ok(handle) => {
+                            self.integrated_player = Some(handle);
+                            self.integrated_connected = false;
+                        }
+                        Err(err) => {
+                            self.logger.warn(
+                                "player",
+                                &format!("integrated player unavailable ({err}); using remote Spotify Connect"),
+                            );
+                            self.dispatch(AppEvent::ShowToast {
+                                level: ToastLevel::Info,
+                                text: String::from(
+                                    "Integrated audio not signed in — run `vynl auth` (using Spotify Connect remote mode)",
+                                ),
+                            });
+                        }
                     }
                 }
 
@@ -322,6 +374,8 @@ impl VynlApp {
                         self.spotify_worker = Some(worker);
                     }
                     Err(err) => {
+                        self.logger
+                            .error("spotify", &format!("failed to start Spotify worker: {err}"));
                         self.dispatch(AppEvent::ShowToast {
                             level: ToastLevel::Error,
                             text: format!("Failed to start Spotify worker: {err}"),
@@ -338,6 +392,10 @@ impl VynlApp {
                 });
             }
             Err(err) => {
+                self.logger.warn(
+                    "auth",
+                    &format!("could not load saved Spotify tokens: {err}"),
+                );
                 self.dispatch(AppEvent::ShowToast {
                     level: ToastLevel::Warning,
                     text: format!("Could not load saved Spotify tokens: {err} — run `vynl auth`"),
@@ -357,42 +415,44 @@ impl VynlApp {
                 any(feature = "rodio-backend", feature = "subprocess-backend")
             ))]
             if let Some(ref integrated) = self.integrated_player {
-                let handled_locally = match &cmd {
+                let send_result = match &cmd {
                     AppCommand::PlayTrackId(track_id) => {
                         let uri = if track_id.starts_with("spotify:") {
                             track_id.clone()
                         } else {
                             format!("spotify:track:{track_id}")
                         };
-                        let _ = integrated.send(IntegratedCommand::LoadTrack {
+                        Some(integrated.send(IntegratedCommand::LoadTrack {
                             spotify_uri: uri,
                             start_playing: true,
                             position_ms: 0,
-                        });
-                        true
+                        }))
                     }
-                    AppCommand::SetPlaying(true) => {
-                        let _ = integrated.send(IntegratedCommand::Play);
-                        true
-                    }
+                    AppCommand::SetPlaying(true) => Some(integrated.send(IntegratedCommand::Play)),
                     AppCommand::SetPlaying(false) => {
-                        let _ = integrated.send(IntegratedCommand::Pause);
-                        true
+                        Some(integrated.send(IntegratedCommand::Pause))
                     }
-                    AppCommand::SeekMs(ms) => {
-                        let _ = integrated.send(IntegratedCommand::Seek(
-                            u32::try_from(*ms).unwrap_or(u32::MAX),
-                        ));
-                        true
-                    }
+                    AppCommand::SeekMs(ms) => Some(integrated.send(IntegratedCommand::Seek(
+                        u32::try_from(*ms).unwrap_or(u32::MAX),
+                    ))),
                     AppCommand::SetVolume(vol) => {
-                        let _ = integrated.send(IntegratedCommand::SetVolume(*vol));
-                        true
+                        Some(integrated.send(IntegratedCommand::SetVolume(*vol)))
                     }
-                    _ => false,
+                    _ => None,
                 };
-                if handled_locally {
-                    continue;
+                match send_result {
+                    Some(Ok(())) => continue,
+                    Some(Err(err)) => {
+                        self.logger.warn(
+                            "player",
+                            &format!(
+                                "integrated player stopped ({err}); falling back to remote Spotify Connect"
+                            ),
+                        );
+                        self.integrated_player = None;
+                        self.integrated_connected = false;
+                    }
+                    None => {}
                 }
             }
 
@@ -576,6 +636,11 @@ impl VynlApp {
     fn apply_integrated_event(&mut self, event: IntegratedEvent) {
         match event {
             IntegratedEvent::Connected { device_name } => {
+                self.integrated_connected = true;
+                self.logger.info(
+                    "player",
+                    &format!("integrated Spotify Connect active: {device_name}"),
+                );
                 self.state.playback.active_device = Some(vynl_core::model::ConnectDevice {
                     id: String::from("vynl-integrated"),
                     name: device_name.clone(),
@@ -599,6 +664,7 @@ impl VynlApp {
                 self.sync_os_bridges(false);
             }
             IntegratedEvent::Stopped => {
+                self.integrated_connected = false;
                 self.state.playback.is_playing = false;
                 self.sync_os_bridges(false);
             }
@@ -606,6 +672,11 @@ impl VynlApp {
                 self.execute_key_action(KeyAction::NextTrack);
             }
             IntegratedEvent::Error(msg) => {
+                self.logger.warn("player", &msg);
+                if msg.contains("session/connect failed") || msg.contains("authentication failed") {
+                    self.integrated_player = None;
+                    self.integrated_connected = false;
+                }
                 self.dispatch(AppEvent::ShowToast {
                     level: ToastLevel::Warning,
                     text: format!("Integrated player: {msg}"),
@@ -788,7 +859,19 @@ impl VynlApp {
     #[expect(clippy::too_many_lines)]
     fn handle_modal_key(&mut self, modal: ActiveModal, key: KeyEvent) {
         if key.code == KeyCode::Esc {
+            let enter_demo = matches!(modal, ActiveModal::SetupWizard { .. })
+                && self.state.user.is_none()
+                && !self.demo_mode;
             self.dispatch(AppEvent::DismissModal);
+            if enter_demo {
+                self.activate_demo_catalog();
+                self.dispatch(AppEvent::ShowToast {
+                    level: ToastLevel::Info,
+                    text: String::from(
+                        "Loaded offline Demo mode — run `vynl auth` when ready to connect Spotify",
+                    ),
+                });
+            }
             return;
         }
 
@@ -1914,5 +1997,40 @@ border = "#242844"
             app.state.route,
             Route::Playlist(String::from("pl-late-night"))
         );
+    }
+
+    #[test]
+    fn setup_wizard_esc_activates_demo_mode_cleanly() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("vynl-tui-setup-esc-{}-{seq}", std::process::id()));
+        let env = EnvSnapshot {
+            xdg_config_home: Some(root.join("config")),
+            xdg_cache_home: Some(root.join("cache")),
+            xdg_state_home: Some(root.join("state")),
+            xdg_runtime_dir: Some(root.join("run")),
+            home: Some(root.clone()),
+            appdata: None,
+            local_appdata: None,
+            temp_dir: root.join("tmp"),
+        };
+        let paths = AppPaths::from_env(&env, false);
+        let mut cfg = AppConfig::default();
+        cfg.integrations.media_controls = false;
+
+        let mut app = VynlApp::new_live(cfg, paths, ImageProtocol::Halfblocks);
+        assert!(matches!(
+            app.state.modal,
+            Some(ActiveModal::SetupWizard { .. })
+        ));
+        assert!(app.state.user.is_none());
+
+        app.handle_key(KeyEvent::plain(KeyCode::Esc));
+        assert!(app.state.modal.is_none());
+        assert!(app.demo_mode);
+        assert!(app.state.user.is_some());
+        assert_ne!(app.state.library.albums.len(), 0);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

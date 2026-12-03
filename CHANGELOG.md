@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-03
+
+### Added
+- Dedicated `librespot` streaming credential authentication during `vynl auth` (`--streaming-only` / `--no-streaming`), persisting reusable `credentials.json` (`0600`) under `~/.local/state/vynl/librespot/` alongside OS-keyring Web API tokens and saved `config.toml` settings.
+- Custom loopback `--redirect-uri` flag for `vynl auth` (e.g. `http://127.0.0.1:8989/login`), persisted as `[spotify].redirect_uri` in `config.toml`, with clearer `Address already in use` diagnostics and `vynl doctor` visibility.
+- Onboarding empty-state panel on `Home` when unauthenticated, and pressing `Esc` in the Setup Wizard now loads the offline Demo catalog as advertised.
+
+### Fixed
+- Integrated `librespot` audio playback now authenticates using persistent `credentials.json` with initial mixer volume, `Spirc::activate()` on track load, real-time queue backpressure in `RodioWorker`, and PipeWire/PulseAudio subprocess fallback when compiled.
+- Playback commands (`Enter`, `Space`, seek, volume) now automatically fall back to Spotify Connect remote control (`SpotifyWorkerHandle`) whenever integrated playback is not signed in or disconnects, instead of being dropped.
+- Updated Spotify Web API client for February 2026 Development Mode changes (`GET /search` `limit=10`, `/playlists/{id}/items` + `item` wrapper fallback, and `/me/library` fallback for track likes) and wired structured API/player error logging to `~/.local/state/vynl/vynl.log`.
+
 ## [0.1.0] - 2026-12-02
 
 ### Added

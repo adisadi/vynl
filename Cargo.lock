@@ -4108,11 +4108,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "vynl-core"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "vynl-images"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "image",
  "reqwest",
@@ -4121,7 +4121,7 @@ dependencies = [
 
 [[package]]
 name = "vynl-player"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "librespot-connect",
  "librespot-core",
@@ -4133,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "vynl-spotify"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "nucleo",
  "redb",
@@ -4143,7 +4143,7 @@ dependencies = [
 
 [[package]]
 name = "vynl-system"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "keyring",
  "notify-rust",
@@ -4153,7 +4153,7 @@ dependencies = [
 
 [[package]]
 name = "vynl-tui"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "crossterm",
  "insta",

@@ -376,14 +376,25 @@ fn random_bytes<const N: usize>() -> Result<[u8; N], String> {
     }
 }
 
-/// Builds the official Spotify OAuth 2.0 PKCE authorization URL.
+/// Builds the official Spotify OAuth 2.0 PKCE authorization URL with [`REQUIRED_SCOPES`].
 #[must_use]
 pub fn build_authorize_url(
     client_id: &str,
     redirect_uri: &str,
     challenge: &PkceChallenge,
 ) -> String {
-    let scope = REQUIRED_SCOPES.join(" ");
+    build_authorize_url_with_scopes(client_id, redirect_uri, challenge, REQUIRED_SCOPES)
+}
+
+/// Builds an official Spotify OAuth 2.0 PKCE authorization URL requesting explicit `scopes`.
+#[must_use]
+pub fn build_authorize_url_with_scopes(
+    client_id: &str,
+    redirect_uri: &str,
+    challenge: &PkceChallenge,
+    scopes: &[&str],
+) -> String {
+    let scope = scopes.join(" ");
     format!(
         "{SPOTIFY_AUTHORIZE_URL}?client_id={}&response_type=code&redirect_uri={}&code_challenge_method=S256&code_challenge={}&state={}&scope={}",
         percent_encode(client_id.trim()),
@@ -392,6 +403,47 @@ pub fn build_authorize_url(
         percent_encode(&challenge.state),
         percent_encode(&scope),
     )
+}
+
+/// Parses a loopback OAuth redirect URI (`http://127.0.0.1:<port><path>` or
+/// `http://localhost:<port><path>`) into `(port, normalized_path)`.
+///
+/// # Errors
+/// Returns a descriptive error if the URI is not an HTTP loopback URI with an explicit port.
+pub fn parse_loopback_redirect_uri(uri: &str) -> Result<(u16, String), String> {
+    let trimmed = uri.trim();
+    let rest = trimmed.strip_prefix("http://").ok_or_else(|| {
+        format!("redirect URI `{trimmed}` must start with `http://127.0.0.1:<port>/...`")
+    })?;
+    let (authority, raw_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let (host, port_str) = authority.split_once(':').ok_or_else(|| {
+        format!("redirect URI `{trimmed}` must include an explicit port (e.g. `:8989`)")
+    })?;
+    if host != "127.0.0.1" && host != "localhost" {
+        return Err(format!(
+            "redirect URI host `{host}` must be `127.0.0.1` (or `localhost`)"
+        ));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| format!("invalid port `{port_str}` in redirect URI `{trimmed}`"))?;
+    if port == 0 {
+        return Err(format!(
+            "redirect URI `{trimmed}` port must be between 1 and 65535"
+        ));
+    }
+    let path_without_query = raw_path.split(['?', '#']).next().unwrap_or("/");
+    let normalized_path = if path_without_query.is_empty() {
+        String::from("/")
+    } else if path_without_query.starts_with('/') {
+        path_without_query.to_owned()
+    } else {
+        format!("/{path_without_query}")
+    };
+    Ok((port, normalized_path))
 }
 
 /// Builds the `application/x-www-form-urlencoded` body for PKCE authorization code exchange.
@@ -434,21 +486,50 @@ pub struct CallbackResult {
 #[derive(Debug)]
 pub struct CallbackServer {
     listener: TcpListener,
+    callback_path: String,
 }
 
 impl CallbackServer {
-    /// Binds a local `TcpListener` to `127.0.0.1:{port}` (`0` chooses an ephemeral port).
+    /// Binds a local `TcpListener` to `127.0.0.1:{port}` (`0` chooses an ephemeral port)
+    /// serving the default `/callback` path.
     ///
     /// # Errors
     /// Returns an error if the local TCP port cannot be bound.
     pub fn bind(port: u16) -> Result<Self, String> {
+        Self::bind_with_path(port, "/callback")
+    }
+
+    /// Binds a local `TcpListener` to `127.0.0.1:{port}` (`0` chooses an ephemeral port)
+    /// accepting callbacks on `callback_path` (e.g. `"/callback"` or `"/login"`).
+    ///
+    /// # Errors
+    /// Returns an error if the local TCP port cannot be bound.
+    pub fn bind_with_path(port: u16, callback_path: impl Into<String>) -> Result<Self, String> {
+        let raw_path = callback_path.into();
+        let trimmed = raw_path.trim();
+        let normalized = if trimmed.is_empty() {
+            String::from("/callback")
+        } else if trimmed.starts_with('/') {
+            trimmed.to_owned()
+        } else {
+            format!("/{trimmed}")
+        };
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|err| {
             format!("failed to bind OAuth callback server on 127.0.0.1:{port}: {err}")
         })?;
         listener
             .set_nonblocking(true)
             .map_err(|err| format!("failed to configure callback listener: {err}"))?;
-        Ok(Self { listener })
+        Ok(Self {
+            listener,
+            callback_path: normalized,
+        })
+    }
+
+    /// Returns the configured callback HTTP path (e.g. `"/callback"` or `"/login"`).
+    #[must_use]
+    pub fn callback_path(&self) -> &str {
+        &self.callback_path
     }
 
     /// Returns the actual bound TCP port on `127.0.0.1`.
@@ -462,16 +543,16 @@ impl CallbackServer {
             .map_err(|err| format!("failed to query callback port: {err}"))
     }
 
-    /// Returns the canonical `http://127.0.0.1:<port>/callback` redirect URI.
+    /// Returns the canonical `http://127.0.0.1:<port><callback_path>` redirect URI.
     ///
     /// # Errors
     /// Returns an error if querying the bound port fails.
     pub fn redirect_uri(&self) -> Result<String, String> {
         let port = self.local_port()?;
-        Ok(format!("http://127.0.0.1:{port}/callback"))
+        Ok(format!("http://127.0.0.1:{port}{}", self.callback_path))
     }
 
-    /// Waits up to `timeout` for a single `GET /callback?code=...&state=...` request,
+    /// Waits up to `timeout` for a single `GET <callback_path>?code=...&state=...` request,
     /// validates `state`, and serves a clean HTML response page.
     ///
     /// # Errors
@@ -486,7 +567,9 @@ impl CallbackServer {
         loop {
             match self.listener.accept() {
                 Ok((mut stream, _addr)) => {
-                    if let Some(outcome) = handle_callback_connection(&mut stream, expected_state) {
+                    if let Some(outcome) =
+                        handle_callback_connection(&mut stream, &self.callback_path, expected_state)
+                    {
                         return outcome;
                     }
                 }
@@ -534,6 +617,7 @@ fn parse_callback_query(query: &str) -> CallbackQuery {
 
 fn handle_callback_connection(
     stream: &mut TcpStream,
+    expected_path: &str,
     expected_state: &str,
 ) -> Option<Result<CallbackResult, String>> {
     let _ = stream.set_nonblocking(false);
@@ -573,12 +657,12 @@ fn handle_callback_connection(
     }
 
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
-    if path != "/callback" {
+    if path != expected_path {
         write_html_response(
             stream,
             "404 Not Found",
             "Not Found",
-            "Waiting for /callback.",
+            &format!("Waiting for {expected_path}."),
         );
         return None;
     }
@@ -1082,6 +1166,51 @@ mod tests {
 
         assert!(TokenBundle::from_json_str("not json").is_err());
         assert!(TokenBundle::from_json_str(r#"{"access_token":""}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_custom_loopback_redirect_uris_and_serves_custom_path() -> Result<(), String> {
+        use super::parse_loopback_redirect_uri;
+
+        assert_eq!(
+            parse_loopback_redirect_uri("http://127.0.0.1:8989/login")?,
+            (8989, String::from("/login"))
+        );
+        assert_eq!(
+            parse_loopback_redirect_uri("http://localhost:8888/callback")?,
+            (8888, String::from("/callback"))
+        );
+        assert!(parse_loopback_redirect_uri("https://127.0.0.1:8989/login").is_err());
+        assert!(parse_loopback_redirect_uri("http://example.com:8989/login").is_err());
+        assert!(parse_loopback_redirect_uri("http://127.0.0.1/login").is_err());
+
+        let server = CallbackServer::bind_with_path(0, "/login")?;
+        let port = server.local_port()?;
+        assert_eq!(
+            server.redirect_uri()?,
+            format!("http://127.0.0.1:{port}/login")
+        );
+
+        let handle = thread::spawn(move || {
+            let mut stream = TcpStream::connect(("127.0.0.1", port))
+                .map_err(|err| format!("connect failed: {err}"))?;
+            stream
+                .write_all(
+                    b"GET /login?code=custom_code&state=state_login HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                )
+                .map_err(|err| format!("write failed: {err}"))?;
+            let mut resp = String::new();
+            let _ = stream.read_to_string(&mut resp);
+            Ok::<String, String>(resp)
+        });
+
+        let result = server.wait_for_callback("state_login", Duration::from_secs(3))?;
+        assert_eq!(result.code, "custom_code");
+        let response = handle
+            .join()
+            .map_err(|_| String::from("client thread failed"))??;
+        assert!(response.starts_with("HTTP/1.1 200 OK"));
         Ok(())
     }
 }

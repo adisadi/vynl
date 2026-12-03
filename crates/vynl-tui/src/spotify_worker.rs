@@ -18,6 +18,7 @@ use vynl_spotify::cache::{CachedMetadata, MetadataStore, PlaylistSnapshot, RedbM
 use vynl_spotify::pkce::{TokenBundle, current_epoch_secs};
 use vynl_system::paths::AppPaths;
 
+use crate::logging::FileLogger;
 use crate::storage;
 
 /// Token refresh leeway before access token expiry (seconds).
@@ -144,8 +145,16 @@ impl SpotifyWorkerHandle {
         let persist_tokens: Box<dyn Fn(&TokenBundle) + Send> = Box::new(move |bundle| {
             let _ = storage::save_tokens(&save_paths, bundle);
         });
+        let logger = FileLogger::new(&paths.log_file);
 
-        Self::spawn_with_transport(transport, client_id, tokens, cache, persist_tokens)
+        Self::spawn_with_transport_and_logger(
+            transport,
+            client_id,
+            tokens,
+            cache,
+            persist_tokens,
+            Some(logger),
+        )
     }
 
     /// Spawns a background Spotify worker using a caller-supplied [`HttpTransport`]
@@ -163,6 +172,27 @@ impl SpotifyWorkerHandle {
     where
         T: HttpTransport + Send + 'static,
     {
+        Self::spawn_with_transport_and_logger(
+            transport,
+            client_id,
+            tokens,
+            cache,
+            on_tokens_refreshed,
+            None,
+        )
+    }
+
+    fn spawn_with_transport_and_logger<T>(
+        transport: T,
+        client_id: String,
+        tokens: TokenBundle,
+        cache: Option<RedbMetadataCache>,
+        on_tokens_refreshed: Box<dyn Fn(&TokenBundle) + Send>,
+        logger: Option<FileLogger>,
+    ) -> Result<Self, String>
+    where
+        T: HttpTransport + Send + 'static,
+    {
         let (req_tx, req_rx) = mpsc::channel::<BackendRequest>();
         let (upd_tx, upd_rx) = mpsc::channel::<BackendUpdate>();
 
@@ -175,6 +205,7 @@ impl SpotifyWorkerHandle {
                     tokens,
                     cache,
                     on_tokens_refreshed,
+                    logger,
                     upd_tx,
                 };
                 ctx.run(&req_rx);
@@ -225,6 +256,7 @@ struct WorkerContext<T: HttpTransport> {
     tokens: TokenBundle,
     cache: Option<RedbMetadataCache>,
     on_tokens_refreshed: Box<dyn Fn(&TokenBundle) + Send>,
+    logger: Option<FileLogger>,
     upd_tx: mpsc::Sender<BackendUpdate>,
 }
 
@@ -601,8 +633,20 @@ impl<T: HttpTransport> WorkerContext<T> {
     }
 
     fn report_error(&self, context: &str, err: &ApiError) {
-        // ADR-0003: HTTP 403 restricted Spotify endpoints degrade silently without nagging.
+        if let Some(ref logger) = self.logger {
+            logger.warn("spotify", &format!("{context}: {err}"));
+        }
+        // ADR-0003: HTTP 403 restricted Spotify endpoints degrade silently without nagging,
+        // except when `/me` itself is denied (usually Development Mode Premium / User Management).
         if err.is_gracefully_degradable() {
+            if context == "profile" {
+                let _ = self.upd_tx.send(BackendUpdate::Toast {
+                    level: ToastLevel::Warning,
+                    text: String::from(
+                        "Spotify returned 403 for /me — verify Premium & Dashboard User Management",
+                    ),
+                });
+            }
             return;
         }
         match err {

@@ -271,6 +271,7 @@ struct RodioWorker {
 #[cfg(feature = "rodio-backend")]
 impl RodioWorker {
     const CHANNEL_CAPACITY: usize = 64;
+    const MAX_QUEUED_BUFFERS: usize = 8;
 
     fn spawn(format: AudioFormat) -> Result<Self, PlayerError> {
         let (cmd_tx, cmd_rx) = mpsc::sync_channel::<RodioCommand>(Self::CHANNEL_CAPACITY);
@@ -289,6 +290,7 @@ impl RodioWorker {
                 // Suppress stderr drop diagnostics so the TUI viewport stays clean.
                 stream.log_on_drop(false);
                 let sink = rodio::Sink::connect_new(stream.mixer());
+                sink.play();
 
                 if init_tx.send(Ok(())).is_err() {
                     sink.stop();
@@ -299,6 +301,16 @@ impl RodioWorker {
                     match cmd {
                         RodioCommand::WritePcm(samples) => {
                             if !samples.is_empty() {
+                                // Pace librespot's decoder to real-time playback so it does not
+                                // buffer an entire song and emit premature EndOfTrack events.
+                                let mut waited = 0_u32;
+                                while sink.len() >= Self::MAX_QUEUED_BUFFERS
+                                    && !sink.is_paused()
+                                    && waited < 400
+                                {
+                                    thread::sleep(std::time::Duration::from_millis(5));
+                                    waited += 1;
+                                }
                                 let source = rodio::buffer::SamplesBuffer::new(
                                     format.channels,
                                     format.sample_rate,
