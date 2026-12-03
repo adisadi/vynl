@@ -37,9 +37,9 @@ rodio = { version = "0.21", default-features = false, features = ["playback"] }
 # Pinned to librespot dev (includes PR #1722 CDN failover on non-206 status, which fixes
 # "track unavailable" / StatusCode(500|530) errors on crates.io 0.8.0; switch back to crates.io
 # as soon as librespot publishes 0.8.1 / 0.9.0).
-librespot-core = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-playback = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
-librespot-connect = { git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-core = { version = "0.8", git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-playback = { version = "0.8", git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
+librespot-connect = { version = "0.8", git = "https://github.com/librespot-org/librespot", rev = "15e02e86c72d96dd39d548e3749f00abe39ffdde", default-features = false, features = ["rustls-tls-webpki-roots"] }
 log = "0.4"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
 notify-rust = { version = "4", default-features = false, features = ["z"] }
