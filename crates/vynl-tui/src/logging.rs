@@ -4,7 +4,7 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Maximum log file size before truncating on open (`2 MiB`).
@@ -107,12 +107,74 @@ impl FileLogger {
     }
 }
 
+struct CrateLogBridge {
+    file: FileLogger,
+    last_librespot_error: Mutex<Option<String>>,
+}
+
+static LOG_BRIDGE: OnceLock<CrateLogBridge> = OnceLock::new();
+
+impl log::Log for CrateLogBridge {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        let target = metadata.target();
+        let relevant = target.starts_with("librespot") || target.starts_with("vynl");
+        relevant && metadata.level() <= log::Level::Info
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if !self.enabled(record.metadata()) {
+            return;
+        }
+        let level = match record.level() {
+            log::Level::Error => LogLevel::Error,
+            log::Level::Warn => LogLevel::Warn,
+            log::Level::Info | log::Level::Debug | log::Level::Trace => LogLevel::Info,
+        };
+        let message = record.args().to_string();
+        if record.level() == log::Level::Error
+            && record.target().starts_with("librespot")
+            && !message.starts_with("Skipping to next track")
+            && let Ok(mut slot) = self.last_librespot_error.lock()
+        {
+            *slot = Some(message.clone());
+        }
+        self.file.log(level, record.target(), &message);
+    }
+
+    fn flush(&self) {}
+}
+
+/// Installs the global `log` crate bridge writing `librespot*` and `vynl*` records
+/// into `path` (never stdout/stderr). Safe to call more than once.
+pub fn install_log_bridge(path: impl Into<PathBuf>) {
+    let bridge = LOG_BRIDGE.get_or_init(|| CrateLogBridge {
+        file: FileLogger::new(path),
+        last_librespot_error: Mutex::new(None),
+    });
+    if log::set_logger(bridge).is_ok() {
+        log::set_max_level(log::LevelFilter::Info);
+    }
+}
+
+/// Consumes the most recent `librespot` `ERROR` diagnostic captured by the log bridge,
+/// if any, so UI toasts can explain why a track failed to load.
+#[must_use]
+pub fn take_last_librespot_error() -> Option<String> {
+    let bridge = LOG_BRIDGE.get()?;
+    bridge
+        .last_librespot_error
+        .lock()
+        .ok()
+        .and_then(|mut slot| slot.take())
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use super::{FileLogger, LogLevel};
+    use super::{CrateLogBridge, FileLogger, LogLevel};
+    use log::Log as _;
 
     static TEST_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -136,6 +198,55 @@ mod tests {
             assert!(lines[0].contains("[INFO] [startup] launched live TUI"));
             assert!(lines[1].contains("[WARN] [spotify] rate limited retrying"));
             assert!(lines[2].contains("[ERROR] [player] device offline"));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn crate_log_bridge_captures_librespot_root_error_without_overwriting_on_skip() {
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("vynl-bridge-test-{}-{seq}", std::process::id()));
+        let path = dir.join("vynl.log");
+        let bridge = CrateLogBridge {
+            file: FileLogger::new(&path),
+            last_librespot_error: std::sync::Mutex::new(None),
+        };
+
+        let root_record = log::Record::builder()
+            .args(format_args!(
+                "Unable to load encrypted file: StatusCode(530)"
+            ))
+            .level(log::Level::Error)
+            .target("librespot_playback::player")
+            .build();
+        bridge.log(&root_record);
+
+        let skip_record = log::Record::builder()
+            .args(format_args!(
+                "Skipping to next track, unable to load track <spotify:track:abc>: ()"
+            ))
+            .level(log::Level::Error)
+            .target("librespot_playback::player")
+            .build();
+        bridge.log(&skip_record);
+
+        let captured = bridge
+            .last_librespot_error
+            .lock()
+            .ok()
+            .and_then(|mut s| s.take());
+        assert_eq!(
+            captured.as_deref(),
+            Some("Unable to load encrypted file: StatusCode(530)")
+        );
+
+        let content = fs::read_to_string(&path);
+        assert!(content.is_ok());
+        if let Ok(text) = content {
+            assert!(text.contains("[ERROR] [librespot_playback::player] Unable to load encrypted"));
+            assert!(text.contains("Skipping to next track"));
         }
 
         let _ = fs::remove_dir_all(&dir);

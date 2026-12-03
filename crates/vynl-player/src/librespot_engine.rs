@@ -708,14 +708,21 @@ fn build_audio_sink(backend: AudioBackendKind) -> Box<dyn AudioSink + Send> {
 
     #[cfg(feature = "rodio-backend")]
     if resolved == Some(AudioBackendKind::Rodio) {
-        if let Ok(sink) = crate::sink::RodioAudioSink::open_default(format) {
-            return Box::new(sink);
+        match crate::sink::RodioAudioSink::open_default(format) {
+            Ok(sink) => {
+                log::info!("vynl-player opened default rodio/cpal audio output");
+                return Box::new(sink);
+            }
+            Err(err) => {
+                log::warn!("rodio default audio device open failed: {err}");
+            }
         }
         #[cfg(feature = "subprocess-backend")]
         if let Some(sink) = try_spawn_default_subprocess(format) {
             return Box::new(sink);
         }
         if let Ok(sink) = crate::sink::RodioAudioSink::new(format) {
+            log::warn!("falling back to headless rodio staging sink (no audible hardware output)");
             return Box::new(sink);
         }
     }
@@ -727,6 +734,7 @@ fn build_audio_sink(backend: AudioBackendKind) -> Box<dyn AudioSink + Send> {
         return Box::new(sink);
     }
 
+    log::warn!("falling back to NullAudioSink (no local audio output device available)");
     Box::new(NullAudioSink::new(format))
 }
 
@@ -739,8 +747,14 @@ fn try_spawn_default_subprocess(format: AudioFormat) -> Option<crate::sink::Subp
         SubprocessCommand::PulseAudio,
         SubprocessCommand::Alsa,
     ] {
-        if let Ok(sink) = SubprocessAudioSink::spawn(&preset, format) {
-            return Some(sink);
+        match SubprocessAudioSink::spawn(&preset, format) {
+            Ok(sink) => {
+                log::info!("vynl-player opened subprocess audio backend: {preset:?}");
+                return Some(sink);
+            }
+            Err(err) => {
+                log::warn!("subprocess audio backend {preset:?} unavailable: {err}");
+            }
         }
     }
     None

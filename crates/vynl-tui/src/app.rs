@@ -672,14 +672,20 @@ impl VynlApp {
                 self.execute_key_action(KeyAction::NextTrack);
             }
             IntegratedEvent::Error(msg) => {
-                self.logger.warn("player", &msg);
+                let detail = if msg.starts_with("track unavailable:") {
+                    crate::logging::take_last_librespot_error()
+                        .map_or_else(|| msg.clone(), |cause| format!("{msg} ({cause})"))
+                } else {
+                    msg.clone()
+                };
+                self.logger.warn("player", &detail);
                 if msg.contains("session/connect failed") || msg.contains("authentication failed") {
                     self.integrated_player = None;
                     self.integrated_connected = false;
                 }
                 self.dispatch(AppEvent::ShowToast {
                     level: ToastLevel::Warning,
-                    text: format!("Integrated player: {msg}"),
+                    text: format!("Integrated player: {detail}"),
                 });
             }
         }

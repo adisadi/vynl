@@ -26,6 +26,7 @@ vynl-player = { workspace = true, default-features = false }
 vynl-spotify.workspace = true
 vynl-system.workspace = true
 crossterm.workspace = true
+log.workspace = true
 
 [dev-dependencies]
 insta.workspace = true

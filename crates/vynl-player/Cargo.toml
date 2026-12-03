@@ -39,6 +39,7 @@ rodio = { workspace = true, optional = true }
 librespot-core = { workspace = true, optional = true }
 librespot-playback = { workspace = true, optional = true }
 librespot-connect = { workspace = true, optional = true }
+log.workspace = true
 tokio = { workspace = true, optional = true }
 
 [lints]

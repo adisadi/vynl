@@ -69,4 +69,6 @@ deny = [
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = []
+# Temporary pin for librespot PR #1722 (CDN failover on non-206 responses);
+# remove once librespot publishes 0.8.1 / 0.9.0 to crates.io.
+allow-git = ["https://github.com/librespot-org/librespot"]

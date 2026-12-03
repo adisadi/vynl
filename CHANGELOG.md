@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-03
+
+### Fixed
+- Fixed `Integrated player: track unavailable` on Spotify tracks by updating `librespot` to include upstream PR #1722 (CDN URL failover when the first edge returns HTTP `500`/`530` instead of `206 Partial Content`).
+- Wired a zero-unsafe `log` crate bridge forwarding `librespot` and `vynl` `INFO`/`WARN`/`ERROR` diagnostics into `~/.local/state/vynl/vynl.log` and surfacing the underlying `librespot` error cause on `track unavailable` toasts.
+- Enabled `subprocess-backend` alongside default `rodio-backend` on `x86_64-unknown-linux-gnu` release builds so Linux systems automatically fall back to PipeWire (`pw-play`) / PulseAudio (`paplay`) / ALSA (`aplay`) if `rodio` fails to open the hardware output, and logged the active audio backend on startup.
+
 ## [0.1.1] - 2026-12-03
 
 ### Added
